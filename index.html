@@ -6258,6 +6258,11 @@ function wireReceipts(){
 let estSelectedId=(()=>{ try{ return localStorage.getItem('dragon-seats-mrp-estimate-sel')||null; }catch(e){ return null; } })();
 function estSetSelected(id){ estSelectedId=id; try{ localStorage.setItem('dragon-seats-mrp-estimate-sel', id||''); }catch(e){} }
 function estById(id){ return (DB.estimates||[]).find(e=>e.id===id); }
+/* List vs. detail: the tab opens on the list of every estimate (like Documents); clicking a row opens it. */
+let estOpen=false;
+let estFilter={q:'', missing:false};
+let estShowCount=40;
+function estOpenRecord(id){ estSetSelected(id); estOpen=!!id; }
 function estItems(){ return DB.items.filter(i=>!i.isProduct).slice().sort((a,b)=>(a.name||'').localeCompare(b.name||'')); }
 function estLineUnit(line, item){
   if(line.unitOverride!=='' && line.unitOverride!=null && !isNaN(Number(line.unitOverride)))
@@ -6298,28 +6303,21 @@ function estTotals(rows){
 }
 function newEstimate(name){
   const e={id:uid(), name:name||'New estimate', date:todayISO(), notes:'', lines:[], createdAt:new Date().toISOString()};
-  DB.estimates.unshift(e); estSetSelected(e.id); save(); return e;
+  DB.estimates.unshift(e); estSetSelected(e.id); estOpen=true; save(); return e;
 }
 function renderEstimates(){
   const el=document.getElementById('panel-estimates');
   if(!Array.isArray(DB.estimates)) DB.estimates=[];
   const all=DB.estimates;
-  let est=estById(estSelectedId);
-  if(!est && all.length){ est=all[0]; estSetSelected(est.id); }
+  let est=estOpen?estById(estSelectedId):null;
+  if(!est){ estOpen=false; renderEstimateList(el); return; }
   document.getElementById('page-actions').innerHTML=
-    (est?'<button class="btn" id="est-pdf">Export PDF</button>':'')+
+    '<button class="btn" id="est-pdf">Export PDF</button>'+
     '<button class="btn accent" id="est-new">+ New estimate</button>';
-  document.getElementById('est-new').addEventListener('click',()=>{ newEstimate(); renderEstimates(); renderCounts(); });
-  if(!est){
-    el.innerHTML='<div class="card"><div class="empty-state"><div class="empty-icon">$</div><div class="empty-title">No estimates yet</div>'+
-      '<div class="empty-sub">Start one with <b>+ New estimate</b>, then add the items a job will need to see what it will cost us before anything is bought.</div></div></div>';
-    return;
-  }
+  document.getElementById('est-new').addEventListener('click',()=>{ newEstimate(); renderEstimates(); renderCounts(); window.scrollTo(0,0); });
   document.getElementById('est-pdf').addEventListener('click',()=>exportEstimatePDF(est));
   const rows=estRows(est), T=estTotals(rows);
-  const picker=all.length>1
-    ? '<label class="tf-field" style="min-width:220px"><span>Estimate</span><select id="est-pick">'+all.map(e=>'<option value="'+e.id+'"'+(e.id===est.id?' selected':'')+'>'+escAttr(e.name||'(untitled)')+(e.date?' — '+escAttr(fmtDate(e.date)):'')+'</option>').join('')+'</select></label>'
-    : '';
+  const picker='';
   const bodyRows=rows.length ? rows.map((r,i)=>
     '<tr data-i="'+i+'"'+(r.missing?' class="cost-missing"':'')+'>'+
       '<td>'+(r.item?escAttr(r.item.name):'<i>(deleted item)</i>')+'</td>'+
@@ -6335,6 +6333,7 @@ function renderEstimates(){
     : '<tr><td colspan="9" class="note">No items yet — search for one below to add it.</td></tr>';
   const opts=estItems().map(i=>'<option value="'+escAttr(i.name||'')+'">').join('');
   el.innerHTML=
+    '<div class="toolbar no-print"><button class="btn sm" id="est-back">&larr; All estimates</button></div>'+
     helpNote('How are these costs worked out?',
       'Internal cost only — this is what the job costs <b>us</b>, not a client price. Each item uses the same cost as Cost Rollup: the latest actual <b>PO/Receipt</b> price first, then its <b>Standard Cost</b> (pack pricing divided out; price breaks picked from the quantity on this estimate), then the best quote on its <b>Links</b> tab. Sub-assemblies use their bundle price, or roll up from their components. Type a number in <b>Unit cost</b> to override it for this estimate only (e.g. a fresh vendor quote); clear it to go back. <b>To buy</b> is the quantity beyond what\'s on hand today — it doesn\'t account for stock already promised to other builds.')+
     '<div class="card"><div class="card-body" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">'+
@@ -6366,8 +6365,7 @@ function renderEstimates(){
       '</div>'+
     '</div></div>';
 
-  const pick=document.getElementById('est-pick');
-  if(pick) pick.addEventListener('change',()=>{ estSetSelected(pick.value); renderEstimates(); });
+  document.getElementById('est-back').addEventListener('click',()=>{ estOpen=false; renderEstimates(); window.scrollTo(0,0); });
   const nm=document.getElementById('est-name');
   nm.addEventListener('change',()=>{ est.name=nm.value.trim()||'Untitled estimate'; save(); renderEstimates(); });
   const dt=document.getElementById('est-date');
@@ -6382,7 +6380,7 @@ function renderEstimates(){
   });
   document.getElementById('est-delete').addEventListener('click',()=>{
     confirmModal('Delete the estimate “'+(est.name||'Untitled')+'”? This can’t be undone.', ()=>{
-      DB.estimates=DB.estimates.filter(x=>x.id!==est.id); estSetSelected(DB.estimates[0]?DB.estimates[0].id:null);
+      DB.estimates=DB.estimates.filter(x=>x.id!==est.id); estSetSelected(null); estOpen=false;
       save(); renderEstimates(); renderCounts();
     }, {okLabel:'Delete'});
   });
@@ -6407,6 +6405,72 @@ function renderEstimates(){
   document.getElementById('est-add-btn').addEventListener('click',doAdd);
   addInp.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); doAdd(); } });
   addQty.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); doAdd(); } });
+}
+function estItemsSummary(est){
+  const names=(est.lines||[]).map(l=>{ const it=itemById(l.itemId); return it?it.name:'(deleted item)'; });
+  if(!names.length) return '';
+  return names.slice(0,2).join(', ')+(names.length>2?' +'+(names.length-2)+' more':'');
+}
+function renderEstimateList(el){
+  const all=DB.estimates||[];
+  document.getElementById('page-actions').innerHTML='<button class="btn accent" id="est-new">+ New estimate</button>';
+  document.getElementById('est-new').addEventListener('click',()=>{ newEstimate(); renderEstimates(); renderCounts(); window.scrollTo(0,0); });
+  if(!all.length){
+    el.innerHTML='<div class="card"><div class="empty-state"><div class="empty-icon">$</div><div class="empty-title">No estimates yet</div>'+
+      '<div class="empty-sub">Start one with <b>+ New estimate</b>, then add the items a job will need to see what it will cost us before anything is bought.</div></div></div>';
+    return;
+  }
+  const info=all.map(e=>{ const rows=estRows(e), T=estTotals(rows); return {e, rows, T, items:estItemsSummary(e)}; });
+  const q=(estFilter.q||'').trim().toLowerCase();
+  const rows=info.filter(r=>{
+    if(estFilter.missing && !r.T.missing) return false;
+    if(q){
+      const hay=[r.e.name, r.e.notes, (r.e.lines||[]).map(l=>(itemById(l.itemId)||{}).name||'').join(' ')].join(' ').toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  }).sort((a,b)=>(b.e.date||'').localeCompare(a.e.date||'') || (b.e.createdAt||'').localeCompare(a.e.createdAt||''));
+  const missingCount=info.filter(r=>r.T.missing).length;
+  const sumTotal=rows.reduce((s,r)=>s+r.T.total,0), sumBuy=rows.reduce((s,r)=>s+r.T.buy,0);
+  const pill=(key,label,n,active)=>'<button class="doc-pill'+(active?' active':'')+'" data-pill="'+key+'">'+label+' <span class="mono">'+n+'</span></button>';
+  const shown=rows.slice(0,estShowCount);
+  el.innerHTML=
+    '<div class="toolbar no-print doc-toolbar">'+
+      '<div class="doc-pills">'+
+        pill('','All',all.length,!estFilter.missing)+
+        pill('missing','Missing cost data',missingCount,estFilter.missing)+
+      '</div>'+
+      '<div class="toolbar-spacer"></div>'+
+      '<div class="search-input"><input type="text" id="est-search" placeholder="Search name, notes, item..." value="'+escAttr(estFilter.q||'')+'"></div>'+
+      '<button class="btn" id="est-list-export">Export</button>'+
+    '</div>'+
+    '<div class="card"><div class="card-body" style="padding:0">'+
+    (shown.length
+      ? '<table class="list-table doc-list"><colgroup><col style="width:21%"><col style="width:11%"><col style="width:22%"><col style="width:14%"><col style="width:12%"><col style="width:10%"><col style="width:10%"></colgroup>'+
+        '<thead><tr><th>Estimate</th><th>Date</th><th>Items</th><th>Notes</th><th>Status</th><th class="num">Job cost</th><th class="num">Cost to buy</th></tr></thead><tbody>'+
+        shown.map(r=>'<tr class="list-row" data-id="'+r.e.id+'">'+
+          '<td title="'+escAttr(r.e.name||'')+'"><b>'+escAttr(r.e.name||'(untitled)')+'</b></td>'+
+          '<td class="mono">'+(r.e.date?fmtDate(r.e.date):'—')+'</td>'+
+          '<td title="'+escAttr((r.e.lines||[]).map(l=>(itemById(l.itemId)||{}).name||'(deleted item)').join(', '))+'">'+(r.items?escAttr(r.items):'<span class="note">No items yet</span>')+' <span class="note">· '+(r.e.lines||[]).length+' line'+((r.e.lines||[]).length===1?'':'s')+'</span></td>'+
+          '<td class="note" title="'+escAttr(r.e.notes||'')+'">'+escAttr(r.e.notes||'—')+'</td>'+
+          '<td>'+(r.T.missing?'<span class="status-badge open" style="margin-left:0" title="'+r.T.missing+' item'+(r.T.missing>1?'s have':' has')+' no cost data — totals are understated">'+r.T.missing+' missing cost</span>':(r.rows.length?'<span class="status-badge closed" style="margin-left:0">Costed</span>':'<span class="status-badge" style="margin-left:0">Empty</span>'))+'</td>'+
+          '<td class="num mono">'+money(r.T.total)+'</td>'+
+          '<td class="num mono">'+money(r.T.buy)+'</td>'+
+        '</tr>').join('')+'</tbody>'+
+        '<tfoot><tr><td colspan="5" style="text-align:right;font-weight:600">'+rows.length+' estimate'+(rows.length===1?'':'s')+(rows.length!==all.length?' shown':'')+'</td><td class="num mono" style="font-weight:700">'+money(sumTotal)+'</td><td class="num mono" style="font-weight:600;padding-right:12px">'+money(sumBuy)+'</td></tr></tfoot>'+
+        '</table>'+
+        (rows.length>shown.length?'<div style="padding:10px;text-align:center"><button class="btn sm" id="est-more">Show '+Math.min(40,rows.length-shown.length)+' more of '+(rows.length-shown.length)+'</button></div>':'')
+      : '<div class="empty-state"><div class="empty-icon">$</div><div class="empty-title">Nothing matches</div><div class="empty-sub">Try another filter or clear the search.</div></div>')+
+    '</div></div>';
+  el.querySelectorAll('.doc-pill').forEach(p=>p.addEventListener('click',()=>{ estFilter.missing=p.dataset.pill==='missing'; estShowCount=40; renderEstimates(); }));
+  el.querySelectorAll('tr.list-row').forEach(tr=>tr.addEventListener('click',()=>{ estOpenRecord(tr.dataset.id); renderEstimates(); window.scrollTo(0,0); }));
+  const s=document.getElementById('est-search'); if(s) s.addEventListener('input',e=>{ const pos=e.target.selectionStart; estFilter.q=e.target.value; estShowCount=40; renderEstimates(); refocusSearch('est-search',pos); });
+  const more=document.getElementById('est-more'); if(more) more.addEventListener('click',()=>{ estShowCount+=40; renderEstimates(); });
+  document.getElementById('est-list-export').addEventListener('click',()=>{
+    const head=['Estimate','Date','Items','Lines','Notes','Total job cost $','Cost to buy $'];
+    const body=rows.map(r=>[r.e.name||'', r.e.date?fmtDate(r.e.date):'', (r.e.lines||[]).map(l=>(itemById(l.itemId)||{}).name||'(deleted item)').join(', '), String((r.e.lines||[]).length), r.e.notes||'', money(r.T.total), money(r.T.buy)]);
+    exportTablePDF('Dragon Seats - Job Estimates', head, body);
+  });
 }
 function exportEstimatePDF(est){
   if(!est) return;
