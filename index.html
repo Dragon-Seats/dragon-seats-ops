@@ -830,6 +830,10 @@ table.ship-table{table-layout:auto;min-width:100%}
 .mfg-scope .status-sel.st-prog{background:#FDF3E2;color:#9A6512;border-color:#E6CF9E}
 .mfg-scope .status-sel.st-done{background:#E7F1EC;color:var(--good);border-color:#BCDFCD}
 .mfg-scope .tf-field{display:flex;flex-direction:column;gap:4px;flex:1 1 140px;min-width:0}
+#panel-estimates .tf-field{display:flex;flex-direction:column;gap:4px;flex:1 1 140px;min-width:0}
+#panel-estimates .tf-field>span{font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-soft)}
+#panel-estimates td input.num{min-height:30px;padding:4px 6px;text-align:right}
+#panel-estimates tfoot td{border-top:2px solid var(--line);padding-top:8px}
 .mfg-scope .tf-field.tf-narrow{flex:0 1 90px}
 .mfg-scope .tf-field.tf-grow{flex:2 1 200px}
 .mfg-scope .tf-field>span{font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-soft)}
@@ -1041,6 +1045,8 @@ table.ship-table{table-layout:auto;min-width:100%}
       <button class="tab" data-tab="bom"><span class="tab-ico">&#8862;</span><span class="tab-label">BOM / Products</span> <span class="count" id="cnt-products">0</span></button>
       <button class="tab" data-tab="suppliers"><span class="tab-ico">&#9737;</span><span class="tab-label">Suppliers &amp; Clients</span> <span class="count" id="cnt-suppliers">0</span></button>
       </div>
+      <div class="sb-group-label">Sales</div>
+      <button class="tab" data-tab="estimates"><span class="tab-ico">&#36;</span><span class="tab-label">Job Estimates</span> <span class="count" id="cnt-estimates">0</span></button>
       <button class="sb-group-toggle" type="button" data-group="planning" aria-expanded="true"><span>Planning</span><span class="sb-group-chevron">&#9656;</span></button>
       <div class="sb-subgroup" data-group="planning">
       <button class="tab" data-tab="demand"><span class="tab-ico">&#9650;</span><span class="tab-label">Demand Plan</span> <span class="count" id="cnt-demand">0</span></button>
@@ -1077,6 +1083,7 @@ table.ship-table{table-layout:auto;min-width:100%}
         <div class="doc-subpanel hidden" id="panel-bom-costing"></div>
       </div>
       <div class="panel hidden" id="panel-suppliers"></div>
+      <div class="panel hidden" id="panel-estimates"></div>
       <div class="panel hidden" id="panel-demand"></div>
       <div class="panel hidden" id="panel-plan"></div>
       <div class="panel hidden" id="panel-docs">
@@ -2922,6 +2929,7 @@ function ensureShape(){
   if(!Array.isArray(DB.bookings)) DB.bookings=[];
   if(!Array.isArray(DB.shipments)) DB.shipments=[];
   if(!Array.isArray(DB.clients)) DB.clients=[];
+  if(!Array.isArray(DB.estimates)) DB.estimates=[];
   DB.shipments.forEach(normalizeShipment);
   purgeRetiredEquipment();
   if(!DB.lists || typeof DB.lists!=='object') DB.lists={};
@@ -3343,6 +3351,7 @@ const TAB_LABELS={
   items:['Items','Inventory, lead time & safety stock'],
   bom:['BOM / Products','Product structure and components'],
   suppliers:['Suppliers & Clients','Vendors you buy from and teams you ship to'],
+  estimates:['Job Estimates','Internal cost of the items a job needs, before we buy'],
   demand:['Demand Plan','Planned builds and requirements'],
   plan:['Planned Orders','Recommended order quantities and timing'],
   docs:['Documents','Receipts, quotes and purchase orders'],
@@ -3466,6 +3475,7 @@ function renderCounts(){
   document.getElementById('cnt-items').textContent=DB.items.length;
   document.getElementById('cnt-products').textContent=DB.items.filter(i=>i.isProduct).length;
   document.getElementById('cnt-suppliers').textContent=DB.suppliers.length+(DB.clients||[]).length;
+  { const ce=document.getElementById('cnt-estimates'); if(ce) ce.textContent=(DB.estimates||[]).length; }
   document.getElementById('cnt-demand').textContent=DB.demandPlan.length;
   document.getElementById('cnt-plan').textContent=liveResults.filter(r=>r.plannedOrders.length).length;
   const closed=closedStatusName();
@@ -3488,6 +3498,7 @@ function renderTab(which){
   else if(which==='items') renderItems();
   else if(which==='bom') setBomSubTab(bomSubTab);
   else if(which==='suppliers') renderSuppliers();
+  else if(which==='estimates') renderEstimates();
   else if(which==='demand') renderDemand();
   else if(which==='plan') renderPlan();
   else if(which==='po') renderPO();
@@ -6234,6 +6245,220 @@ function wireReceipts(){
       save(); renderReceipts();
     });
   });
+}
+
+/* ---------------- Job Estimates (Sales) ----------------
+   Internal cost worksheet for pricing a job before anything is bought. Each estimate is a list
+   of catalog Items (not finished products) with quantities. Unit cost per line follows the same
+   rules as Cost Rollup (latest PO/Receipt price, then Standard Cost / pack / price breaks, then the
+   best Links quote; sub-assemblies use their bundle price or roll up from components), except a
+   price-break tier is picked from the quantity on this estimate. A line can also take a manual
+   unit cost (e.g. a fresh vendor quote) that applies to this estimate only.
+   Data lives in DB.estimates, so it syncs, exports and imports with everything else. */
+let estSelectedId=(()=>{ try{ return localStorage.getItem('dragon-seats-mrp-estimate-sel')||null; }catch(e){ return null; } })();
+function estSetSelected(id){ estSelectedId=id; try{ localStorage.setItem('dragon-seats-mrp-estimate-sel', id||''); }catch(e){} }
+function estById(id){ return (DB.estimates||[]).find(e=>e.id===id); }
+function estItems(){ return DB.items.filter(i=>!i.isProduct).slice().sort((a,b)=>(a.name||'').localeCompare(b.name||'')); }
+function estLineUnit(line, item){
+  if(line.unitOverride!=='' && line.unitOverride!=null && !isNaN(Number(line.unitOverride)))
+    return {unit:Number(line.unitOverride), missing:false, label:'Manual cost (this estimate only)', manual:true};
+  if(!item) return {unit:0, missing:true, label:'Item was deleted'};
+  const qty=Number(line.qty)||0;
+  if(!(item.lines && item.lines.length)){
+    const r=resolvePartCost(item);
+    const tiers=sortedTiersOf(item);
+    if(r.type==='Standard' && tiers.length){
+      let t=tiers[0]; tiers.forEach(b=>{ if(qty>=b.minQty) t=b; });
+      return {unit:t.price, missing:false, label:'Price break '+fmtQty(t.minQty)+'+ @ $'+t.price.toFixed(2)+' (picked from this qty)'};
+    }
+  }
+  const c=recipeUnitCost(item, []);
+  return {unit:c.unit, missing:c.missing, label:c.missing?'No cost data':c.label};
+}
+function estRows(est){
+  return (est.lines||[]).map(line=>{
+    const item=itemById(line.itemId);
+    const qty=Number(line.qty)||0;
+    const c=estLineUnit(line, item);
+    const onHand=item?(Number(item.onHand)||0):0;
+    const toBuy=Math.max(0, qty-onHand);
+    const sup=item?primarySupplierForItem(item):null;
+    return {line, item, qty, unit:c.unit, ext:c.unit*qty, missing:c.missing, manual:!!c.manual, label:c.label,
+      onHand, toBuy, buyCost:c.unit*toBuy, supplier:sup?sup.name:'', uom:item?(item.uom||'ea'):'',
+      lead:item&&item.leadTimeDays!==''&&item.leadTimeDays!=null?Number(item.leadTimeDays):null};
+  });
+}
+function estTotals(rows){
+  return {
+    total:rows.reduce((s,r)=>s+r.ext,0),
+    buy:rows.reduce((s,r)=>s+r.buyCost,0),
+    missing:rows.filter(r=>r.missing).length,
+    maxLead:rows.reduce((m,r)=>(r.toBuy>0&&r.lead!=null&&r.lead>m)?r.lead:m,0)
+  };
+}
+function newEstimate(name){
+  const e={id:uid(), name:name||'New estimate', date:todayISO(), notes:'', lines:[], createdAt:new Date().toISOString()};
+  DB.estimates.unshift(e); estSetSelected(e.id); save(); return e;
+}
+function renderEstimates(){
+  const el=document.getElementById('panel-estimates');
+  if(!Array.isArray(DB.estimates)) DB.estimates=[];
+  const all=DB.estimates;
+  let est=estById(estSelectedId);
+  if(!est && all.length){ est=all[0]; estSetSelected(est.id); }
+  document.getElementById('page-actions').innerHTML=
+    (est?'<button class="btn" id="est-pdf">Export PDF</button>':'')+
+    '<button class="btn accent" id="est-new">+ New estimate</button>';
+  document.getElementById('est-new').addEventListener('click',()=>{ newEstimate(); renderEstimates(); renderCounts(); });
+  if(!est){
+    el.innerHTML='<div class="card"><div class="empty-state"><div class="empty-icon">$</div><div class="empty-title">No estimates yet</div>'+
+      '<div class="empty-sub">Start one with <b>+ New estimate</b>, then add the items a job will need to see what it will cost us before anything is bought.</div></div></div>';
+    return;
+  }
+  document.getElementById('est-pdf').addEventListener('click',()=>exportEstimatePDF(est));
+  const rows=estRows(est), T=estTotals(rows);
+  const picker=all.length>1
+    ? '<label class="tf-field" style="min-width:220px"><span>Estimate</span><select id="est-pick">'+all.map(e=>'<option value="'+e.id+'"'+(e.id===est.id?' selected':'')+'>'+escAttr(e.name||'(untitled)')+(e.date?' — '+escAttr(fmtDate(e.date)):'')+'</option>').join('')+'</select></label>'
+    : '';
+  const bodyRows=rows.length ? rows.map((r,i)=>
+    '<tr data-i="'+i+'"'+(r.missing?' class="cost-missing"':'')+'>'+
+      '<td>'+(r.item?escAttr(r.item.name):'<i>(deleted item)</i>')+'</td>'+
+      '<td class="note">'+(r.supplier?escAttr(r.supplier):'—')+'</td>'+
+      '<td class="num"><input type="number" class="num est-qty" min="0" step="any" value="'+escAttr(r.line.qty)+'" style="width:80px"> <span class="note">'+escAttr(r.uom)+'</span></td>'+
+      '<td class="num mono">'+fmtQty(r.onHand)+'</td>'+
+      '<td class="num"><input type="number" class="num est-unit" min="0" step="any" placeholder="'+(r.manual?'':(r.missing?'—':r.unit.toFixed(2)))+'" value="'+(r.manual?escAttr(r.line.unitOverride):'')+'" title="Leave blank to use the catalog cost. Type a number to override for this estimate only." style="width:95px"></td>'+
+      '<td class="num mono">'+(r.missing?'—':money(r.ext))+'</td>'+
+      '<td class="num mono">'+(r.toBuy>0?fmtQty(r.toBuy)+' · '+(r.missing?'—':money(r.buyCost)):'<span class="note">in stock</span>')+'</td>'+
+      '<td class="note">'+escAttr(r.label)+'</td>'+
+      '<td class="num"><button class="btn sm danger est-del" type="button">Remove</button></td>'+
+    '</tr>').join('')
+    : '<tr><td colspan="9" class="note">No items yet — search for one below to add it.</td></tr>';
+  const opts=estItems().map(i=>'<option value="'+escAttr(i.name||'')+'">').join('');
+  el.innerHTML=
+    helpNote('How are these costs worked out?',
+      'Internal cost only — this is what the job costs <b>us</b>, not a client price. Each item uses the same cost as Cost Rollup: the latest actual <b>PO/Receipt</b> price first, then its <b>Standard Cost</b> (pack pricing divided out; price breaks picked from the quantity on this estimate), then the best quote on its <b>Links</b> tab. Sub-assemblies use their bundle price, or roll up from their components. Type a number in <b>Unit cost</b> to override it for this estimate only (e.g. a fresh vendor quote); clear it to go back. <b>To buy</b> is the quantity beyond what\'s on hand today — it doesn\'t account for stock already promised to other builds.')+
+    '<div class="card"><div class="card-body" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">'+
+      picker+
+      '<label class="tf-field" style="flex:1 1 240px"><span>Job / estimate name</span><input id="est-name" value="'+escAttr(est.name)+'" autocomplete="off"></label>'+
+      '<label class="tf-field" style="flex:0 1 160px"><span>Date</span><input id="est-date" type="date" value="'+escAttr(est.date||'')+'"></label>'+
+      '<label class="tf-field" style="flex:2 1 300px"><span>Notes</span><input id="est-notes" value="'+escAttr(est.notes||'')+'" placeholder="Client, scope, assumptions…" autocomplete="off"></label>'+
+      '<div class="row-actions no-print" style="display:flex;gap:6px"><button class="btn sm" id="est-dup" type="button">Duplicate</button><button class="btn sm danger" id="est-delete" type="button">Delete</button></div>'+
+    '</div></div>'+
+    '<div class="kpi-strip">'+
+      '<div class="kpi"><b>'+money(T.total)+'</b><span>Total job cost</span></div>'+
+      '<div class="kpi"><b>'+money(T.buy)+'</b><span>Cost to buy (beyond stock)</span></div>'+
+      '<div class="kpi"><b>'+rows.length+'</b><span>Line'+(rows.length===1?'':'s')+'</span></div>'+
+      '<div class="kpi'+(T.missing?' warn':'')+'"><b>'+T.missing+'</b><span>Missing cost data</span></div>'+
+      '<div class="kpi"><b>'+(T.maxLead?T.maxLead+' d':'—')+'</b><span>Longest lead time to buy</span></div>'+
+    '</div>'+
+    (T.missing?'<p class="cost-warning">'+T.missing+' item'+(T.missing>1?'s have':' has')+' no cost data — the totals above are understated until they get a cost (on the Items tab, or type a unit cost here).</p>':'')+
+    '<div class="card"><div class="card-head"><h3>Items</h3></div><div class="card-body" style="overflow-x:auto">'+
+      '<table style="min-width:980px"><colgroup><col style="width:20%"><col style="width:11%"><col style="width:12%"><col style="width:7%"><col style="width:10%"><col style="width:10%"><col style="width:12%"><col style="width:12%"><col style="width:8%"></colgroup>'+
+      '<thead><tr><th>Item</th><th>Supplier</th><th class="num">Qty</th><th class="num">On hand</th><th class="num">Unit cost</th><th class="num">Line cost</th><th class="num">To buy · cost</th><th>Cost source</th><th class="num"></th></tr></thead>'+
+      '<tbody>'+bodyRows+'</tbody>'+
+      (rows.length?'<tfoot><tr><td colspan="5" style="text-align:right;font-weight:600">Total job cost</td><td class="num mono" style="font-weight:700">'+money(T.total)+'</td><td class="num mono" style="font-weight:600">'+money(T.buy)+'</td><td colspan="2"></td></tr></tfoot>':'')+
+      '</table>'+
+      '<div class="no-print" style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">'+
+        '<input id="est-add-item" list="est-itemlist" placeholder="Search items to add…" autocomplete="off" style="flex:1 1 280px;max-width:420px">'+
+        '<input id="est-add-qty" type="number" min="0" step="any" value="1" class="num" style="width:80px" title="Quantity">'+
+        '<button class="btn accent sm" id="est-add-btn" type="button">+ Add item</button>'+
+        '<datalist id="est-itemlist">'+opts+'</datalist>'+
+      '</div>'+
+    '</div></div>';
+
+  const pick=document.getElementById('est-pick');
+  if(pick) pick.addEventListener('change',()=>{ estSetSelected(pick.value); renderEstimates(); });
+  const nm=document.getElementById('est-name');
+  nm.addEventListener('change',()=>{ est.name=nm.value.trim()||'Untitled estimate'; save(); renderEstimates(); });
+  const dt=document.getElementById('est-date');
+  dt.addEventListener('change',()=>{ est.date=dt.value; save(); });
+  const nt=document.getElementById('est-notes');
+  nt.addEventListener('change',()=>{ est.notes=nt.value; save(); });
+  document.getElementById('est-dup').addEventListener('click',()=>{
+    const copy=JSON.parse(JSON.stringify(est));
+    copy.id=uid(); copy.name=(est.name||'Estimate')+' (copy)'; copy.date=todayISO(); copy.createdAt=new Date().toISOString();
+    copy.lines.forEach(l=>{ l.id=uid(); });
+    DB.estimates.unshift(copy); estSetSelected(copy.id); save(); renderEstimates(); renderCounts();
+  });
+  document.getElementById('est-delete').addEventListener('click',()=>{
+    confirmModal('Delete the estimate “'+(est.name||'Untitled')+'”? This can’t be undone.', ()=>{
+      DB.estimates=DB.estimates.filter(x=>x.id!==est.id); estSetSelected(DB.estimates[0]?DB.estimates[0].id:null);
+      save(); renderEstimates(); renderCounts();
+    }, {okLabel:'Delete'});
+  });
+  el.querySelectorAll('tbody tr[data-i]').forEach(tr=>{
+    const line=est.lines[Number(tr.dataset.i)];
+    tr.querySelector('.est-qty').addEventListener('change',e=>{ line.qty=Math.max(0, Number(e.target.value)||0); save(); renderEstimates(); });
+    tr.querySelector('.est-unit').addEventListener('change',e=>{ const v=e.target.value.trim(); line.unitOverride=(v===''?'':Math.max(0, Number(v)||0)); save(); renderEstimates(); });
+    tr.querySelector('.est-del').addEventListener('click',()=>{ est.lines=est.lines.filter(l=>l!==line); save(); renderEstimates(); });
+  });
+  const addInp=document.getElementById('est-add-item'), addQty=document.getElementById('est-add-qty');
+  const doAdd=()=>{
+    const q=addInp.value.trim().toLowerCase(); if(!q) return;
+    const item=estItems().find(i=>(i.name||'').trim().toLowerCase()===q);
+    if(!item){ alertModal('No item named “'+addInp.value.trim()+'”. Pick one from the list, or add it on the Items tab first.'); return; }
+    const qty=Math.max(0, Number(addQty.value)||0)||1;
+    const existing=est.lines.find(l=>l.itemId===item.id);
+    if(existing) existing.qty=(Number(existing.qty)||0)+qty;
+    else est.lines.push({id:uid(), itemId:item.id, qty, unitOverride:''});
+    save(); renderEstimates();
+    const again=document.getElementById('est-add-item'); if(again) again.focus();
+  };
+  document.getElementById('est-add-btn').addEventListener('click',doAdd);
+  addInp.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); doAdd(); } });
+  addQty.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); doAdd(); } });
+}
+function exportEstimatePDF(est){
+  if(!est) return;
+  if(!pdfAvailable()){ alertModal("PDF library didn't load -- try Print instead."); return; }
+  const rows=estRows(est), T=estTotals(rows);
+  const doc=new window.jspdf.jsPDF({orientation:'portrait', unit:'mm', format:'letter'});
+  const pageW=doc.internal.pageSize.getWidth(), pageH=doc.internal.pageSize.getHeight();
+  const M=14, RED=[170,2,1], STEEL=[110,110,110];
+  const now=new Date();
+  const createdStr=now.toLocaleDateString('en-US',{month:'short',day:'2-digit',year:'numeric'})+' '+now.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
+  let y=16, textX=M;
+  try{ const logo=document.querySelector('.sb-brand img'); if(logo && logo.src && logo.src.indexOf('data:image/png')===0){ doc.addImage(logo.src,'PNG',M,9,17,13); textX=M+20; } }catch(e){}
+  doc.setFont('helvetica','bold'); doc.setFontSize(15); doc.setTextColor(0); doc.text('Dragon Seats', textX, y);
+  doc.setFont('helvetica','normal'); doc.setFontSize(8.5); doc.setTextColor(...STEEL); doc.text('Ops', textX, y+5);
+  doc.setFont('helvetica','bold'); doc.setFontSize(16); doc.setTextColor(...RED); doc.text('INTERNAL COST ESTIMATE', pageW-M, y, {align:'right'});
+  doc.setFont('helvetica','normal'); doc.setFontSize(10); doc.setTextColor(0); doc.text(pdfSafe(est.name||'Untitled'), pageW-M, y+6, {align:'right'});
+  doc.setFontSize(8.5); doc.setTextColor(...STEEL);
+  doc.text(pdfSafe('Estimate date: '+(est.date?fmtDate(est.date):'-')), pageW-M, y+11, {align:'right'});
+  doc.text('PDF created: '+createdStr, pageW-M, y+15.5, {align:'right'});
+  y=36; doc.setDrawColor(...RED); doc.setLineWidth(0.6); doc.line(M, y, pageW-M, y); y+=6;
+  doc.setFont('helvetica','bold'); doc.setFontSize(8); doc.setTextColor(...RED);
+  doc.text('INTERNAL USE ONLY - our costs, not a client price.', M, y); y+=5;
+  if(est.notes){
+    doc.setFont('helvetica','normal'); doc.setFontSize(9); doc.setTextColor(0);
+    const wrapped=doc.splitTextToSize(pdfSafe('Notes: '+est.notes), pageW-2*M); doc.text(wrapped, M, y); y+=wrapped.length*4.2+1;
+  }
+  doc.autoTable({
+    startY:y+1, margin:{left:M,right:M},
+    head:[['Item','Supplier','Qty','On hand','Unit cost','Line cost','To buy','Buy cost','Cost source']],
+    body:rows.map(r=>[pdfSafe(r.item?r.item.name:'(deleted item)'), pdfSafe(r.supplier||'-'), fmtQty(r.qty)+' '+pdfSafe(r.uom), fmtQty(r.onHand),
+      r.missing?'-':pdfMoney(r.unit), r.missing?'-':pdfMoney(r.ext), fmtQty(r.toBuy), r.missing?'-':pdfMoney(r.buyCost), pdfSafe(r.label)]),
+    foot:[[{content:'Totals',colSpan:5,styles:{halign:'right'}}, pdfMoney(T.total), '', pdfMoney(T.buy), '']],
+    styles:{fontSize:7.5, cellPadding:1.6, overflow:'linebreak'},
+    headStyles:{fillColor:RED, textColor:255, fontStyle:'bold'},
+    footStyles:{fillColor:[243,241,238], textColor:0, fontStyle:'bold'},
+    columnStyles:{0:{cellWidth:38},1:{cellWidth:22},2:{halign:'right',cellWidth:15},3:{halign:'right',cellWidth:13},4:{halign:'right',cellWidth:18},5:{halign:'right',cellWidth:20},6:{halign:'right',cellWidth:13},7:{halign:'right',cellWidth:19},8:{cellWidth:'auto',fontSize:6.5,textColor:STEEL}},
+    didParseCell:d=>{ if((d.section==='head'||d.section==='foot') && [2,3,4,5,6,7].includes(d.column.index)) d.cell.styles.halign='right'; }
+  });
+  let fy=doc.lastAutoTable.finalY+8;
+  if(fy>pageH-40){ doc.addPage(); fy=20; }
+  const box=(label,val,x,w,red)=>{ doc.setDrawColor(220); doc.setLineWidth(0.3); doc.rect(x,fy,w,16);
+    doc.setFont('helvetica','normal'); doc.setFontSize(7.5); doc.setTextColor(...STEEL); doc.text(label,x+3,fy+5);
+    doc.setFont('helvetica','bold'); doc.setFontSize(12); doc.setTextColor(...(red?RED:[0,0,0])); doc.text(val,x+3,fy+12); };
+  const bw=(pageW-2*M-9)/4;
+  box('TOTAL JOB COST', pdfMoney(T.total), M, bw, true);
+  box('COST TO BUY (BEYOND STOCK)', pdfMoney(T.buy), M+bw+3, bw);
+  box('LONGEST LEAD TIME', T.maxLead?T.maxLead+' days':'-', M+2*(bw+3), bw);
+  box('MISSING COST DATA', String(T.missing)+' item'+(T.missing===1?'':'s'), M+3*(bw+3), bw, T.missing>0);
+  fy+=22;
+  doc.setFont('helvetica','normal'); doc.setFontSize(7.5); doc.setTextColor(...STEEL);
+  doc.text(doc.splitTextToSize('Costs use the latest PO/Receipt price, then Standard Cost (price breaks picked from this quantity), then the best Links quote. "To buy" is quantity beyond current on-hand stock and does not account for stock committed to other builds.'+(T.missing?' Totals are understated: some items have no cost data.':''), pageW-2*M), M, fy);
+  doc.save(('estimate-'+(est.name||'untitled')).replace(/[^a-z0-9]+/gi,'-').toLowerCase()+'.pdf');
 }
 
 /* ---------------- PDF export helper (jsPDF, bundled offline) ---------------- */
